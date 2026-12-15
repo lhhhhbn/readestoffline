@@ -92,7 +92,9 @@ jobs:
 
       - name: Install dependencies
         shell: pwsh
-        run: pnpm install --frozen-lockfile
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @readest/readest-app setup-vendors
 
       - name: Build Windows x64 NSIS installer
         shell: pwsh
@@ -151,6 +153,11 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: "platform-tools"
+
       - name: Setup Android NDK
         run: sdkmanager "ndk;28.2.13676358"
 
@@ -165,7 +172,9 @@ jobs:
           workspaces: .
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @readest/readest-app setup-vendors
 
       - name: Build Android arm64 APK
         env:
