@@ -241,13 +241,17 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
           TAG: ${{ needs.prepare.outputs.release_tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-files/* --clobber
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* -R "$REPO" --clobber
           else
             gh release create "$TAG" release-files/* \
+              -R "$REPO" \
+              --target "$TARGET_SHA" \
               --title "Readest Offline v${VERSION} (${TAG})" \
               --notes "由 GitHub Actions 自动构建的 Readest Offline 双端安装包。"
           fi
