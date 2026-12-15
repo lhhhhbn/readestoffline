@@ -42,6 +42,16 @@ pnpm install --frozen-lockfile
 .\scripts\build-android-arm64.ps1
 ```
 
+## 云端构建（GitHub Actions）
+
+仓库已内置零官方密钥依赖的云端构建工作流 [`.github/workflows/build-offline.yml`](.github/workflows/build-offline.yml)：
+
+1. 打开 GitHub 仓库的 **Actions** → 选择 **Build Readest Offline** → 点击 **Run workflow**；
+2. 按需勾选构建 Windows x64（`.exe`）、Android arm64（`.apk`）以及是否自动发布到 **Releases**；
+3. 构建完成后直接在 Actions 页面下载 Artifact（或从 Releases 下载）。
+
+> 可选：如需 Android 使用固定自有签名密钥，可在仓库 **Settings → Secrets and variables → Actions** 中配置 `ANDROID_KEY_BASE64`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；未配置时会自动使用自签名证书打包可直接安装的 Release APK。
+
 ## 详细说明文档
 
 - 全部定制提交清单、Submodule 补丁维护与上游 `rebase` 同步流程：[docs/FORK_CUSTOMIZATIONS.md](docs/FORK_CUSTOMIZATIONS.md)
