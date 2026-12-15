@@ -1,0 +1,13 @@
+# Local parallel build acceleration for multi-core hosts (e.g. 16C/32T, 32GB RAM).
+# Keeps full release optimization (opt-level = 3) with ThinLTO so runtime performance
+# is preserved while avoiding single-threaded LLVM codegen bottlenecks.
+
+[build]
+jobs = 32
+
+[profile.release]
+codegen-units = 16
+lto = "thin"
+
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,--threads=32"]

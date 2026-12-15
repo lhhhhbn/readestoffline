@@ -1,0 +1,258 @@
+diff --git a/fixed-layout.js b/fixed-layout.js
+index f5f4325..d1f7f0a 100644
+--- a/fixed-layout.js
++++ b/fixed-layout.js
+@@ -823,7 +823,7 @@ export class FixedLayout extends HTMLElement {
+                 // PDF.js paints opaque paper into a transparent iframe. Keep
+                 // its backing opaque too, including when WebKit merges moving
+                 // layers after a turn, or a cached layer edge shows as a line.
+-                backgroundColor: onZoom ? this.#pageColors.background || '#ffffff' : element.style.backgroundColor,
++                backgroundColor: onZoom ? this.#pageColors?.background || '#ffffff' : element.style.backgroundColor,
+                 flexShrink: '0',
+                 // Preparing a portrait sibling must preserve its hidden layout state.
+                 display: preview && element.style.display === 'none'
+@@ -1709,7 +1709,7 @@ export class FixedLayout extends HTMLElement {
+         if (old?.background === value?.background && old?.foreground === value?.foreground
+             && old?.keepImages === value?.keepImages) return
+         this.cancelPageTurn()
+-        this.#pageColors = value
++        this.#pageColors = value ?? {}
+         this.#render()
+     }
+     get scrolled() {
+diff --git a/pdf.js b/pdf.js
+index 66af880..bf33ccd 100644
+--- a/pdf.js
++++ b/pdf.js
+@@ -440,6 +440,13 @@ const MAX_RENDER_DPR = 2
+ // Hard ceiling on a single page's bitmap area (~3.1 Mpx ≈ 12.6 MB) so a large
+ // tablet page can't blow the budget even after the dpr clamp.
+ const MAX_CANVAS_PIXELS = 2048 * 1536
++// Android WebView does not share iOS WKWebView's strict ~2 GB jetsam ceiling.
++// Clamping high-DPR Android tablets to 2x forces a blurry initial paint followed
++// by a 150 ms delayed detail overlay (and invalidates native page-turn captures).
++// Allow full native sharpness up to 3x within a generous tablet pixel budget,
++// while still falling back to the detail layer on deep zoom.
++const ANDROID_MAX_RENDER_DPR = 3
++const ANDROID_MAX_CANVAS_PIXELS = 4096 * 2560
+ // Ceiling on a decoded image (4 bytes per pixel), a few times the page budget so
+ // zooming still has detail. Scanned scores carry 1-bit ~9000x12000 px pages that
+ // pdf.js would otherwise decode to ~430 MB bitmaps; iOS holds those in the WebKit
+@@ -454,22 +461,38 @@ const MAX_IMAGE_BYTES = 4 * MAX_CANVAS_PIXELS * 4
+ // raster ended up coarser than the screen, the browser upscaled it into the CSS
+ // box, and PDF text looked blurry (readest #5251). iPadOS reports a desktop
+ // ("Macintosh") user agent, so touch points are what give a tablet away.
++const diagNow = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now())
++const diagPdf = (event, data, durMs) => {
++    try {
++        globalThis.__readestDiagLog?.('pdf', event, data, durMs)
++    } catch {
++        // Never interfere with PDF rendering if logger hook throws.
++    }
++}
++
++const isAndroidWebView = () => /Android/i.test(navigator.userAgent)
++
+ const isMobileWebView = () => {
+     const ua = navigator.userAgent
+     return /Android|iPhone|iPad|iPod/i.test(ua)
+         || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1)
+ }
+ 
++const getRenderLimits = () => (isAndroidWebView()
++    ? { maxRenderDpr: ANDROID_MAX_RENDER_DPR, maxCanvasPixels: ANDROID_MAX_CANVAS_PIXELS }
++    : { maxRenderDpr: MAX_RENDER_DPR, maxCanvasPixels: MAX_CANVAS_PIXELS })
++
+ // The device pixel ratio to rasterise this page at: the real dpr on desktop, or
+-// on mobile the dpr clamped by both MAX_RENDER_DPR and the per-canvas pixel
++// on mobile the dpr clamped by both maxRenderDpr and the per-canvas pixel
+ // budget. Never below 1 (CSS resolution).
+ const getRenderDpr = (page, zoom) => {
+     let dpr = devicePixelRatio || 1
+     if (isMobileWebView()) {
+-        dpr = Math.min(dpr, MAX_RENDER_DPR)
++        const { maxRenderDpr, maxCanvasPixels } = getRenderLimits()
++        dpr = Math.min(dpr, maxRenderDpr)
+         const { width, height } = page.getViewport({ scale: zoom || 1 })
+         const area = width * height * dpr * dpr
+-        if (area > MAX_CANVAS_PIXELS) dpr *= Math.sqrt(MAX_CANVAS_PIXELS / area)
++        if (area > maxCanvasPixels) dpr *= Math.sqrt(maxCanvasPixels / area)
+     }
+     return Math.max(1, dpr)
+ }
+@@ -515,6 +538,7 @@ const detailSources = new WeakMap()
+ const details = new WeakMap()
+ const scrollWatched = new WeakSet()
+ let detailTimer = null
++let detailScheduledAt = 0
+ const isPageTurning = doc => doc.defaultView?.frameElement?.parentElement
+     ?.hasAttribute('data-page-turn-view')
+ 
+@@ -541,11 +565,24 @@ const dropDetail = doc => {
+ const updateDetail = async doc => {
+     // A retained turn moves the existing canvases. Re-cropping the detail to
+     // the moving viewport cuts a new edge into the page and exposes a seam.
+-    if (isPageTurning(doc)) return
++    if (isPageTurning(doc)) {
++        diagPdf('detail-skip', { reason: 'page-turning', pageNum: detailSources.get(doc)?.page?.pageNumber })
++        return
++    }
+     const source = detailSources.get(doc)
+     // Where the page bitmap already matches the screen, there is nothing to add.
+     const visible = source?.renderDpr < devicePixelRatio && getVisibleRect(doc)
+-    if (!visible) return dropDetail(doc)
++    if (!visible) {
++        if (source) {
++            diagPdf('detail-skip', {
++                reason: source.renderDpr >= devicePixelRatio ? 'dpr-sufficient' : 'not-visible',
++                pageNum: source.page?.pageNumber,
++                renderDpr: Math.round(source.renderDpr * 1000) / 1000,
++                dpr: devicePixelRatio,
++            })
++        }
++        return dropDetail(doc)
++    }
+     const { page, zoom, renderDpr, colorMatrix, imageRects } = source
+     const dpr = devicePixelRatio
+     // Whole device pixels on screen, so the bitmap maps 1:1 onto them.
+@@ -569,6 +606,17 @@ const updateDetail = async doc => {
+         height: `${canvas.height / dpr}px`,
+         pointerEvents: 'none',
+     })
++    const detailStartAt = diagNow()
++    const waitSinceScheduleMs = detailScheduledAt ? Math.round((detailStartAt - detailScheduledAt) * 100) / 100 : null
++    diagPdf('detail-start', {
++        pageNum: page.pageNumber,
++        zoom: Math.round(zoom * 1000) / 1000,
++        dpr,
++        renderDpr: Math.round(renderDpr * 1000) / 1000,
++        detailW: canvas.width,
++        detailH: canvas.height,
++        waitSinceScheduleMs,
++    })
+     const viewport = page.getViewport({ scale: zoom * dpr,
+         offsetX: -left * dpr, offsetY: -top * dpr })
+     const task = page.render({ canvasContext: canvas.getContext('2d'), viewport })
+@@ -577,6 +625,7 @@ const updateDetail = async doc => {
+     try {
+         await task.promise
+     } catch {
++        diagPdf('detail-cancelled', { pageNum: page.pageNumber }, diagNow() - detailStartAt)
+         if (details.get(doc) === detail) details.delete(doc)
+         canvas.width = canvas.height = 0
+         return
+@@ -591,6 +640,15 @@ const updateDetail = async doc => {
+     }
+     doc.querySelector('#canvas')?.append(canvas)
+     clipBase(doc, [left, top, left + canvas.width / dpr, top + canvas.height / dpr])
++    const doneAt = diagNow()
++    diagPdf('detail-done', {
++        pageNum: page.pageNumber,
++        detailW: canvas.width,
++        detailH: canvas.height,
++        dpr,
++        renderDpr: Math.round(renderDpr * 1000) / 1000,
++        sinceScheduleMs: detailScheduledAt ? Math.round((doneAt - detailScheduledAt) * 100) / 100 : null,
++    }, doneAt - detailStartAt)
+ }
+ 
+ const updateDetails = () => {
+@@ -604,6 +662,8 @@ const updateDetails = () => {
+ 
+ const scheduleDetails = () => {
+     clearTimeout(detailTimer)
++    detailScheduledAt = diagNow()
++    diagPdf('detail-schedule', { delayMs: 150, docs: detailDocs.size })
+     detailTimer = setTimeout(updateDetails, 150)
+ }
+ 
+@@ -854,8 +914,12 @@ const render = async (page, doc, zoom, pageColors) => {
+         pageColors?.keepImages, getFontScale(doc)].join('|')
+     const rendered = renderedFor.get(doc)
+     // A page turn or resize can bring the page on screen without changing it.
+-    if (rendered?.page === page && rendered.signature === signature) return scheduleDetails()
++    if (rendered?.page === page && rendered.signature === signature) {
++        diagPdf('render-skip', { pageNum: page.pageNumber, zoom: Math.round(zoom * 1000) / 1000 })
++        return scheduleDetails()
++    }
+ 
++    const renderStartAt = diagNow()
+     // Increment generation to invalidate any in-progress render for this doc
+     const generation = (renderGenerations.get(doc) || 0) + 1
+     renderGenerations.set(doc, generation)
+@@ -885,6 +949,8 @@ const render = async (page, doc, zoom, pageColors) => {
+     // annotation layers live in real display coordinates.
+     const renderDpr = getRenderDpr(page, zoom)
+     const renderScale = zoom * renderDpr
++    const dpr = devicePixelRatio || 1
++    const mobile = isMobileWebView()
+     doc.documentElement.style.setProperty('--total-scale-factor', zoom)
+     doc.documentElement.style.setProperty('--user-unit', '1')
+     doc.documentElement.style.setProperty('--scale-round-x', '1px')
+@@ -893,6 +959,24 @@ const render = async (page, doc, zoom, pageColors) => {
+     // box, the text layer and the annotation layer (all in display coordinates).
+     const renderViewport = page.getViewport({ scale: renderScale })
+     const displayViewport = page.getViewport({ scale: zoom })
++    const { maxRenderDpr, maxCanvasPixels } = getRenderLimits()
++    const unclampedArea = Math.round(displayViewport.width * displayViewport.height * Math.min(dpr, maxRenderDpr) ** 2)
++    diagPdf('render-start', {
++        pageNum: page.pageNumber,
++        generation,
++        zoom: Math.round(zoom * 1000) / 1000,
++        dpr,
++        renderDpr: Math.round(renderDpr * 1000) / 1000,
++        mobile,
++        clampedByMaxDpr: mobile && dpr > maxRenderDpr,
++        clampedByPixels: mobile && unclampedArea > maxCanvasPixels,
++        unclampedArea,
++        maxCanvasPixels,
++        displayW: Math.round(displayViewport.width),
++        displayH: Math.round(displayViewport.height),
++        renderW: Math.round(renderViewport.width),
++        renderH: Math.round(renderViewport.height),
++    })
+ 
+     // the canvas must be in the `PDFDocument`'s `ownerDocument`
+     // (`globalThis.document` by default); that's where the fonts are loaded
+@@ -936,10 +1020,13 @@ const render = async (page, doc, zoom, pageColors) => {
+         }
+     }
+ 
++    const canvasDoneAt = diagNow()
++    const colorStartAt = diagNow()
+     const imageRects = operatorList ? getImageRects(operatorList, renderViewport.transform) : []
+     const keptImageRects = colorMatrix && pageColors.keepImages
+         ? getKeptImageRects(imageRects, canvas.width, canvas.height) : []
+     if (colorMatrix) applyPageColors(canvas, colorMatrix, keptImageRects)
++    const colorMs = diagNow() - colorStartAt
+ 
+     // Bail out if a newer render has started or iframe was removed
+     if (renderGenerations.get(doc) !== generation || !doc.defaultView) {
+@@ -964,6 +1051,16 @@ const render = async (page, doc, zoom, pageColors) => {
+         oldCanvas.height = 0
+     }
+     canvasElement.replaceChildren(doc.adoptNode(canvas))
++    diagPdf('render-canvas-mounted', {
++        pageNum: page.pageNumber,
++        generation,
++        canvasW: canvas.width,
++        canvasH: canvas.height,
++        renderDpr: Math.round(renderDpr * 1000) / 1000,
++        dpr,
++        needsDetail: renderDpr < dpr,
++        colorMs: Math.round(colorMs * 100) / 100,
++    }, canvasDoneAt - renderStartAt)
+     setDetailSource(doc, { page, zoom, renderDpr, colorMatrix, imageRects: keptImageRects })
+ 
+     // The page is one canvas under a text layer that covers all of it, so
+@@ -1036,6 +1133,10 @@ const render = async (page, doc, zoom, pageColors) => {
+     await new pdfjsLib.AnnotationLayer({ page, viewport: displayViewport, div, linkService }).render({
+         annotations: await page.getAnnotations(),
+     })
++    diagPdf('render-complete', {
++        pageNum: page.pageNumber,
++        generation,
++    }, diagNow() - renderStartAt)
+ }
+ 
+ const renderPage = async (page, getImageBlob) => {
